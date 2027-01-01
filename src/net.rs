@@ -13,6 +13,9 @@
 //! secret are closed before anything is read. The app keeps [`Node::trusted`] and the secret key
 //! between runs.
 //!
+//! An app with a pairing of its own (say, two devices that see each other on the local network)
+//! runs it on the same endpoint with [`Node::accept_app`], then calls [`Node::trust`].
+//!
 //! **Wire** (ALPN [`ALPN`], one bidirectional stream, frames of `u32be length || postcard`):
 //! the dialer sends `Hello { secret, summary }`; the listener answers `Reply { items, summary }`
 //! with its items the dialer lacks or holds differently; the dialer merges them and sends
@@ -29,7 +32,7 @@ use std::time::Duration;
 use iroh::endpoint::{Connection, RecvStream, SendStream, VarInt, presets};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey};
 use serde::{Deserialize, Serialize};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc};
 
 use crate::store::{Replicated, Store, Summary};
 
@@ -141,6 +144,8 @@ struct Shared<T: Replicated> {
     pairing: Mutex<Option<[u8; 32]>>,
     /// Keys changed here by syncs other devices started.
     changes: broadcast::Sender<Vec<String>>,
+    /// The app's own protocol and who takes its connections ([`Node::accept_app`]).
+    app: Mutex<Option<(Vec<u8>, mpsc::Sender<Connection>)>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -179,6 +184,7 @@ impl<T: Replicated> Node<T> {
             trusted: Mutex::new(trusted),
             pairing: Mutex::new(None),
             changes: broadcast::channel(16).0,
+            app: Mutex::new(None),
         });
         let accept = tokio::spawn(accept_loop(endpoint.clone(), shared.clone()));
         Ok(Self {
@@ -204,6 +210,29 @@ impl<T: Replicated> Node<T> {
     #[must_use]
     pub fn trusted(&self) -> BTreeSet<[u8; 32]> {
         lock(&self.shared.trusted).clone()
+    }
+
+    /// The node's endpoint, for an address lookup of the app's (mDNS on the local network) or a
+    /// connection of its own protocol. Its ALPNs are the node's: use [`Node::accept_app`].
+    #[must_use]
+    pub const fn endpoint(&self) -> &Endpoint {
+        &self.endpoint
+    }
+
+    /// Trusts a device the app has paired with by a protocol of its own.
+    pub fn trust(&self, id: [u8; 32]) {
+        lock(&self.shared.trusted).insert(id);
+    }
+
+    /// Takes connections that speak `alpn` too, on the same endpoint, from any device: trusted or
+    /// not is for the app to say, and none of them can reach the store. A new call replaces the
+    /// last. Connections the app is too slow to take are closed.
+    #[must_use]
+    pub fn accept_app(&self, alpn: &[u8]) -> mpsc::Receiver<Connection> {
+        let (tx, rx) = mpsc::channel(4);
+        *lock(&self.shared.app) = Some((alpn.to_vec(), tx));
+        self.endpoint.set_alpns(vec![ALPN.to_vec(), alpn.to_vec()]);
+        rx
     }
 
     /// Stops trusting a device.
@@ -343,6 +372,17 @@ async fn accept_loop<T: Replicated>(endpoint: Endpoint, shared: Arc<Shared<T>>) 
             let Ok(Ok(conn)) = tokio::time::timeout(TIMEOUT, incoming).await else {
                 return;
             };
+            if conn.alpn() != ALPN {
+                let app = lock(&shared.app)
+                    .as_ref()
+                    .filter(|(alpn, _)| conn.alpn() == alpn.as_slice())
+                    .map(|(_, tx)| tx.clone());
+                if let Some(app) = app {
+                    // Dropping a connection that isn't taken closes it.
+                    let _ = app.try_send(conn);
+                }
+                return;
+            }
             // Every finished sync is announced, even one that changed nothing (a pairing).
             if let Ok(Ok(changed)) = tokio::time::timeout(TIMEOUT, serve(&conn, &shared)).await {
                 let _ = shared.changes.send(changed);

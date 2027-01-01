@@ -77,6 +77,16 @@ impl Stamp {
             device: device.into(),
         }
     }
+
+    /// This, or as much later as it takes to come after everything in `seen`. A device's clock can say
+    /// the same twice, or go back, and a write named like one it replaces would be dropped with it.
+    #[must_use]
+    pub(crate) fn after<'a>(mut self, seen: impl Iterator<Item = &'a Self>) -> Self {
+        if let Some(last) = seen.map(|s| s.ms).max() {
+            self.ms = self.ms.max(last.saturating_add(1));
+        }
+        self
+    }
 }
 
 /// One write to a [`Field::Decide`] field: the value, its stamp, and the writes it replaces
@@ -386,11 +396,15 @@ impl Doc {
         }
     }
 
-    /// Writes a [`Field::Decide`] field, replacing every write this device has seen there.
+    /// Writes a [`Field::Decide`] field, replacing every write this device has seen there. It is stamped
+    /// later than those, whatever `stamp` says.
     pub fn decide(&mut self, key: &str, v: impl Into<Value>, stamp: Stamp) {
-        let replaces = match self.0.get(key) {
-            Some(Field::Decide(w)) => w.iter().map(|w| w.stamp.clone()).collect(),
-            _ => SortedSet::new(),
+        let (replaces, stamp) = match self.0.get(key) {
+            Some(Field::Decide(w)) => (
+                w.iter().map(|w| w.stamp.clone()).collect(),
+                stamp.after(w.iter().flat_map(|w| w.replaces.iter().chain([&w.stamp]))),
+            ),
+            _ => (SortedSet::new(), stamp),
         };
         self.apply(
             key,
