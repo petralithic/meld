@@ -460,3 +460,50 @@ async fn devices_pair_and_keep_syncing() {
     assert_eq!(reopened.paired(), 1);
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// Two decisions in a millisecond, or after the clock was set back: the last one stays.
+#[test]
+fn a_decision_stays_whatever_the_clock_says() {
+    for times in [[5, 5, 5], [5, 9, 5]] {
+        let mut d = Doc::new();
+        for (i, &ms) in (0i64..).zip(&times) {
+            d.decide("weapon", i, st(ms, "mac"));
+            assert!(d.conflicts().is_empty(), "{times:?}");
+            assert_eq!(d.value("weapon"), Some(i.into()), "{times:?}");
+        }
+    }
+}
+
+/// An app pairs two devices by its own protocol on the node's endpoint; until it says so, that
+/// protocol opens nothing else.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_app_pairs_devices_by_its_own_protocol() {
+    use iroh::endpoint::VarInt;
+    use meld::net::{Node, Relays, new_secret_key};
+    const APP: &[u8] = b"test/pair/1";
+    let node = || async {
+        let store = Arc::new(Mutex::new(Store::<Doc>::new()));
+        Node::bind(new_secret_key(), Relays::Disabled, store, BTreeSet::new())
+            .await
+            .unwrap()
+    };
+    let (mac, phone) = (node().await, node().await);
+    let mut item = Doc::new();
+    item.max("bolts", 7);
+    let store = mac.store();
+    store.lock().unwrap().items.insert("slot".into(), item);
+    let mut calls = mac.accept_app(APP);
+
+    let addr = mac.endpoint().addr();
+    let conn = phone.endpoint().connect(addr, APP).await.unwrap();
+    let taken = calls.recv().await.unwrap();
+    assert_eq!(*taken.remote_id().as_bytes(), phone.id());
+    phone.trust(mac.id());
+    let synced = phone.sync_with(mac.id(), &mac.addrs()).await;
+    assert!(synced.is_err(), "the Mac hasn't trusted the phone yet");
+
+    mac.trust(phone.id());
+    conn.close(VarInt::from_u32(0), b"");
+    let synced = phone.sync_with(mac.id(), &mac.addrs()).await.unwrap();
+    assert_eq!(synced, ["slot"]);
+}

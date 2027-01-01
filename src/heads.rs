@@ -34,9 +34,12 @@ impl Heads {
         Self::default()
     }
 
-    /// Writes `content` as a new version replacing every version here.
+    /// Writes `content` as a new version replacing every version here. It is stamped later than those,
+    /// whatever `stamp` says.
     pub fn write(&mut self, content: Vec<u8>, stamp: Stamp) {
         let replaces = self.0.iter().map(|v| v.stamp.clone()).collect();
+        let seen = self.0.iter();
+        let stamp = stamp.after(seen.flat_map(|v| v.replaces.iter().chain([&v.stamp])));
         let hash = *blake3::hash(&content).as_bytes();
         self.merge(&Self(BTreeSet::from([Version {
             stamp,
@@ -85,5 +88,50 @@ impl crate::Replicated for Heads {
 
     fn same(&self, other: &Self) -> bool {
         self == other
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(ms: u64) -> Stamp {
+        Stamp {
+            ms,
+            device: "mac".into(),
+        }
+    }
+
+    #[test]
+    fn the_last_write_stays_whatever_the_clock_says() {
+        // Twice in a millisecond, then a clock set back: to before, and to the time of one replaced.
+        for times in [&[5, 5, 5][..], &[5, 9, 2], &[5, 9, 5], &[5, 9, 5, 5, 9]] {
+            let mut h = Heads::new();
+            let mut relay = Heads::new();
+            for (i, &ms) in (0u8..).zip(times) {
+                h.write(vec![i], at(ms));
+                assert_eq!(h.settled(), Some(&[i][..]), "{times:?}");
+                relay.merge(&h);
+                assert_eq!(relay, h, "{times:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_write_over_a_conflict_is_later_than_both_sides() {
+        let mut h = Heads::new();
+        h.write(vec![1], at(5));
+        let mut other = Heads::new();
+        other.write(
+            vec![2],
+            Stamp {
+                ms: 90,
+                device: "phone".into(),
+            },
+        );
+        h.merge(&other);
+        h.write(vec![3], at(6));
+        assert_eq!(h.0.first().map(|v| v.stamp.ms), Some(91));
+        assert_eq!(h.settled(), Some(&[3][..]));
     }
 }
